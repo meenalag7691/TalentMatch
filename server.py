@@ -283,7 +283,7 @@ candidates_db = list(DEFAULT_CANDIDATES)
 # ---------------------------------------------------------------------------
 # LLM Helper Functions with Auto-Retry
 # ---------------------------------------------------------------------------
-def call_groq_with_retry(messages: list, response_format: dict, max_retries: int = 5):
+def call_groq_with_retry(messages: list, response_format: dict, max_retries: int = 3):
     if not client:
         raise ValueError("GROQ_API_KEY is not configured on the server.")
 
@@ -299,7 +299,7 @@ def call_groq_with_retry(messages: list, response_format: dict, max_retries: int
             if "rate_limit" in err_str or "429" in err_str:
                 if attempt == max_retries - 1:
                     raise
-                wait_sec = 6 * (attempt + 1)
+                wait_sec = 2 * (attempt + 1)
                 print(f"[Groq RateLimit] Sleeping {wait_sec}s before retry (attempt {attempt + 1}/{max_retries})...")
                 time.sleep(wait_sec)
             else:
@@ -410,7 +410,7 @@ def extract_text_from_docx(file_bytes: bytes) -> str:
 # ---------------------------------------------------------------------------
 # API Endpoints
 # ---------------------------------------------------------------------------
-@app.get("/api/health")
+@app.api_route("/api/health", methods=["GET", "HEAD"])
 def get_health():
     return {
         "status": "healthy",
@@ -531,10 +531,13 @@ async def analyze_single_resume(
         file_bytes = await file.read()
         if not file_bytes:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
-        if ext == ".pdf":
-            text_content = extract_text_from_pdf(file_bytes)
-        else:
-            text_content = extract_text_from_docx(file_bytes)
+        try:
+            if ext == ".pdf":
+                text_content = extract_text_from_pdf(file_bytes)
+            else:
+                text_content = extract_text_from_docx(file_bytes)
+        except Exception as e:
+            raise HTTPException(status_code=422, detail=f"Failed to extract text from document: {str(e)}")
     elif resume_text and resume_text.strip():
         text_content = resume_text.strip()
     else:
@@ -544,18 +547,21 @@ async def analyze_single_resume(
         raise HTTPException(status_code=422, detail="No readable text found in the provided resume.")
 
     # Target Job Specification
-    if custom_job_description and custom_job_description.strip():
-        job_schema = JobD.model_json_schema()
-        system_prompt = f"Extract structured job requirements. Return ONLY valid JSON matching this schema:\n{job_schema}\nIf min experience missing, return 0.0."
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": f"Analyze this job description:\n{custom_job_description.strip()}"}
-        ]
-        resp = call_groq_with_retry(messages, {"type": "json_object"})
-        job_obj = JobD(**json.loads(resp.choices[0].message.content))
-        time.sleep(1)
-    else:
-        job_obj = get_parsed_job_object()
+    try:
+        if custom_job_description and custom_job_description.strip():
+            job_schema = JobD.model_json_schema()
+            system_prompt = f"Extract structured job requirements. Return ONLY valid JSON matching this schema:\n{job_schema}\nIf min experience missing, return 0.0."
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": f"Analyze this job description:\n{custom_job_description.strip()}"}
+            ]
+            resp = call_groq_with_retry(messages, {"type": "json_object"})
+            job_obj = JobD(**json.loads(resp.choices[0].message.content))
+            time.sleep(1)
+        else:
+            job_obj = get_parsed_job_object()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Job description analysis failed: {str(e)}")
 
     # Parse and Score
     try:
@@ -656,16 +662,26 @@ def evaluate_text(req: EvaluateTextRequest):
 # ---------------------------------------------------------------------------
 # Static Frontend Serving for Production
 # ---------------------------------------------------------------------------
-frontend_dist = Path(__file__).parent / "frontend" / "dist"
+frontend_dist = (Path(__file__).parent / "frontend" / "dist").resolve()
 if frontend_dist.exists():
-    app.mount("/assets", StaticFiles(directory=str(frontend_dist / "assets")), name="assets")
+    assets_dir = frontend_dist / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
-    @app.get("/{full_path:path}")
+    @app.api_route("/{full_path:path}", methods=["GET", "HEAD"])
     async def serve_spa(full_path: str):
-        # Serve exact file if exists, else index.html for SPA routing
-        target = frontend_dist / full_path
-        if target.exists() and target.is_file():
-            return FileResponse(target)
+        # Never mask missing API endpoints with index.html
+        if full_path == "api" or full_path.startswith("api/"):
+            raise HTTPException(status_code=404, detail="API endpoint not found")
+        # Serve exact file only if strictly inside frontend_dist (prevents path traversal)
+        if full_path:
+            target = (frontend_dist / full_path).resolve()
+            try:
+                target.relative_to(frontend_dist)
+                if target.is_file():
+                    return FileResponse(target)
+            except ValueError:
+                pass
         return FileResponse(frontend_dist / "index.html")
 
 if __name__ == "__main__":
